@@ -8,8 +8,10 @@ from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, PeerFloodError
 
 CONFIG_FILE = "config.json"
-MIN_GAP = 1 # seconds between two sends (keeps your account safe)
-MAX_BATCH = 100  # max usernames in one list
+MIN_GAP = 1  # seconds between two sends FROM THE SAME account
+MAX_BATCH = 50  # max usernames in one message
+
+LINE_RE = re.compile(r"^\s*(?:([^\s@/]+)\s+)?((?:@\w{3,}[\s,]*)+)$")
 
 
 def save_config(cfg):
@@ -35,23 +37,40 @@ def load_config():
 
 async def main():
     cfg = load_config()
-    user = TelegramClient("user_session", cfg["api_id"], cfg["api_hash"])
+    accounts = cfg.get("accounts", {"1": "user_session"})
+    keys = {k.lower(): k for k in accounts}
+    default = next(iter(accounts))
+    clients = {
+        k: TelegramClient(v, cfg["api_id"], cfg["api_hash"])
+        for k, v in accounts.items()
+    }
+    last_send = {k: 0.0 for k in accounts}
     bot = TelegramClient("bot_session", cfg["api_id"], cfg["api_hash"])
-    state = {"last_send": 0.0, "busy": False}
+    state = {"busy": False}
 
     def is_owner(event):
         return event.sender_id == cfg["my_id"]
 
+    def is_allowed(event):
+        return is_owner(event) or event.sender_id in cfg.get("allowed_ids", [])
+
     @bot.on(events.NewMessage(pattern=r"^/start"))
     async def start(event):
-        if not is_owner(event):
+        if not is_allowed(event):
             return
         await event.reply(
-            "Send me one or more @usernames (separated by space or new line) "
-            "and I will send your message to them one by one.\n"
+            "Send: account-name @username @username2 (one account per line).\n"
+            "Without an account name, the first account is used.\n"
+            "/accounts shows the account names.\n"
             "To change the message: /set your new message\n"
             "To see the current message: /show"
         )
+
+    @bot.on(events.NewMessage(pattern=r"^/accounts"))
+    async def show_accounts(event):
+        if not is_allowed(event):
+            return
+        await event.reply("Accounts: " + ", ".join(accounts) + "\nDefault: " + default)
 
     @bot.on(events.NewMessage(pattern=r"(?s)^/set\s+(.+)"))
     async def set_message(event):
@@ -63,46 +82,66 @@ async def main():
 
     @bot.on(events.NewMessage(pattern=r"^/show"))
     async def show_message(event):
-        if not is_owner(event):
+        if not is_allowed(event):
             return
         await event.reply("Current message:\n\n" + cfg["message"])
 
-    @bot.on(events.NewMessage(pattern=r"(?s)^\s*@\w{3,}[\s,@\w]*$"))
+    @bot.on(events.NewMessage(pattern=r"(?s)^\s*(?:[^\s@/]+\s+)?@\w{3,}"))
     async def send_many(event):
-        if not is_owner(event):
+        if not is_allowed(event):
             return
         if state["busy"]:
             await event.reply("Still sending the previous list. Please wait.")
             return
-        targets = list(dict.fromkeys(re.findall(r"@\w{3,}", event.raw_text)))
-        if len(targets) > MAX_BATCH:
+        jobs = []
+        for line in event.raw_text.splitlines():
+            if not line.strip():
+                continue
+            m = LINE_RE.match(line)
+            if not m:
+                await event.reply("I did not understand this line:\n" + line)
+                return
+            if m.group(1):
+                key = keys.get(m.group(1).lower())
+                if key is None:
+                    await event.reply(
+                        "Unknown account: " + m.group(1)
+                        + "\nAvailable: " + ", ".join(accounts)
+                    )
+                    return
+            else:
+                key = default
+            for t in re.findall(r"@\w{3,}", m.group(2)):
+                jobs.append((key, t))
+        jobs = list(dict.fromkeys(jobs))
+        if len(jobs) > MAX_BATCH:
             await event.reply(f"Too many. Max {MAX_BATCH} usernames at once.")
             return
         state["busy"] = True
         ok, failed = [], []
+        blocked = set()
         try:
-            total = len(targets) * MIN_GAP
-            await event.reply(
-                f"Sending to {len(targets)} user(s), one by one. "
-                f"About {total} seconds."
-            )
-            for t in targets:
-                wait = MIN_GAP - (time.time() - state["last_send"])
+            await event.reply(f"Sending {len(jobs)} message(s), one by one.")
+            for key, t in jobs:
+                if key in blocked:
+                    failed.append(f"{t} (account {key} is limited)")
+                    continue
+                wait = MIN_GAP - (time.time() - last_send[key])
                 if wait > 0:
                     await asyncio.sleep(wait)
                 try:
-                    await user.send_message(t, cfg["message"])
-                    ok.append(t)
+                    await clients[key].send_message(t, cfg["message"])
+                    ok.append(f"{t} ({key})")
                 except (FloodWaitError, PeerFloodError):
-                    failed.append(f"{t} (Telegram limit, stopped)")
+                    blocked.add(key)
+                    failed.append(f"{t} (Telegram limit on account {key})")
                     await event.reply(
-                        "Telegram is limiting your account. Stopped. "
-                        "Wait a few hours before sending again."
+                        f"Telegram is limiting account {key}. Skipping it. "
+                        "Wait a few hours before using it again."
                     )
-                    break
                 except Exception as e:
                     failed.append(f"{t} ({e})")
-                state["last_send"] = time.time()
+                last_send[key] = time.time()
         finally:
             state["busy"] = False
         report = f"Done.\nSent: {len(ok)}\nFailed: {len(failed)}"
@@ -110,7 +149,10 @@ async def main():
             report += "\n\n" + "\n".join(failed)
         await event.reply(report)
 
-    await user.start()
+    for k, c in clients.items():
+        await c.start()
+        me = await c.get_me()
+        print(f"Account {k}: logged in as {me.first_name}")
     await bot.start(bot_token=cfg["bot_token"])
     print("Bot is running. Do not close this window.")
     await bot.run_until_disconnected()
